@@ -8,10 +8,10 @@
       "name": "Kho Tài Nguyên Cá Nhân",
       "author": "skyness0208",
       "path": "https://raw.githubusercontent.com/skyness0208/vbook-personal-vault/main/plugin.zip",
-      "version": 4,
+      "version": 5,
       "source": "https://github.com",
       "icon": "https://raw.githubusercontent.com/skyness0208/vbook-personal-vault/main/icon.png",
-      "description": "Skin app, Skin reader, Giọng tts, Plugin, Ảnh nền — hỗ trợ gom nhóm mục nhỏ bằng dấu #.",
+      "description": "Skin app, Skin reader, Giọng tts, Plugin, Ảnh nền — gom mục nhỏ theo mẫu #tên mục-tên file.",
       "type": "novel",
       "locale": "vi_VN"
     }
