@@ -1,0 +1,192 @@
+name: Extract Skin & Plugin Previews
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '.previews/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pillow
+        run: pip install --quiet pillow
+
+      - name: Extract and composite previews from ZIP packages
+        run: |
+          python3 - << 'PYEOF'
+          import io, json, os, zipfile
+          from PIL import Image, ImageDraw, ImageFilter
+
+          PREVIEW_ROOT = ".previews"
+          os.makedirs(PREVIEW_ROOT, exist_ok=True)
+
+          def find_member(zf, rel_path):
+              if not rel_path:
+                  return None
+              norm = rel_path.lstrip("./").replace("\\", "/")
+              names = zf.namelist()
+              if norm in names:
+                  return norm
+              low = norm.lower()
+              for n in names:
+                  if n.lower() == low or n.lower().endswith("/" + low):
+                      return n
+              return None
+
+          def composite_store_card(app_bytes, reader_bytes):
+              app_img = Image.open(io.BytesIO(app_bytes)).convert("RGBA")
+              reader_img = Image.open(io.BytesIO(reader_bytes)).convert("RGBA")
+
+              W, H = app_img.size
+              if W < 600:
+                  scale = 900 / float(W)
+                  app_img = app_img.resize((int(W * scale), int(H * scale)), Image.LANCZOS)
+                  W, H = app_img.size
+
+              # Reader inset: ~44% width, rounded corners + subtle border + soft shadow at bottom-right
+              inset_w = int(W * 0.44)
+              inset_h = int(inset_w * reader_img.height / float(reader_img.width))
+              max_h = int(H * 0.46)
+              if inset_h > max_h:
+                  inset_h = max_h
+                  inset_w = int(inset_h * reader_img.width / float(reader_img.height))
+
+              inset = reader_img.resize((inset_w, inset_h), Image.LANCZOS)
+              radius = max(12, int(inset_w * 0.06))
+
+              # Antialiased rounded corner mask (2x supersampled)
+              mask = Image.new("L", (inset_w * 2, inset_h * 2), 0)
+              mdraw = ImageDraw.Draw(mask)
+              mdraw.rounded_rectangle([0, 0, inset_w * 2 - 1, inset_h * 2 - 1], radius=radius * 2, fill=255)
+              mask = mask.resize((inset_w, inset_h), Image.LANCZOS)
+
+              rounded_inset = Image.new("RGBA", (inset_w, inset_h), (0, 0, 0, 0))
+              rounded_inset.paste(inset, (0, 0), mask)
+
+              # Subtle border around inset
+              border_layer = Image.new("RGBA", (inset_w, inset_h), (0, 0, 0, 0))
+              bdraw = ImageDraw.Draw(border_layer)
+              bdraw.rounded_rectangle([0, 0, inset_w - 1, inset_h - 1], radius=radius, outline=(255, 255, 255, 70), width=max(1, int(W * 0.0025)))
+              rounded_inset = Image.alpha_composite(rounded_inset, border_layer)
+
+              margin_r = int(W * 0.03)
+              margin_b = int(H * 0.035)
+              pos_x = W - inset_w - margin_r
+              pos_y = H - inset_h - margin_b
+
+              # Soft drop shadow
+              pad = max(16, int(W * 0.025))
+              shadow_alpha = Image.new("L", (inset_w + pad * 2, inset_h + pad * 2), 0)
+              sdraw = ImageDraw.Draw(shadow_alpha)
+              sdraw.rounded_rectangle([pad, pad, pad + inset_w - 1, pad + inset_h - 1], radius=radius, fill=165)
+              shadow_alpha = shadow_alpha.filter(ImageFilter.GaussianBlur(radius=pad // 2))
+              shadow = Image.new("RGBA", shadow_alpha.size, (0, 0, 0, 0))
+              shadow.putalpha(shadow_alpha)
+
+              canvas = app_img.copy()
+              canvas.alpha_composite(shadow, (pos_x - pad, pos_y - pad + max(3, int(W * 0.006))))
+              canvas.alpha_composite(rounded_inset, (pos_x, pos_y))
+              return canvas.convert("RGB")
+
+          def process_zip(zip_path):
+              rel_no_ext = os.path.splitext(zip_path)[0]
+              try:
+                  with zipfile.ZipFile(zip_path, "r") as zf:
+                      names = zf.namelist()
+                      skin_json_name = find_member(zf, "skin.json")
+                      if skin_json_name:
+                          skin_data = json.loads(zf.read(skin_json_name).decode("utf-8", errors="replace"))
+                          app_prev = find_member(zf, skin_data.get("appPreview"))
+                          reader_prev = find_member(zf, skin_data.get("preview"))
+
+                          # Fallback by common preview filenames if fields omitted
+                          if not app_prev:
+                              for n in names:
+                                  if os.path.basename(n).lower().startswith("app_preview") and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                      app_prev = n
+                                      break
+                          if not reader_prev:
+                              for n in names:
+                                  bn = os.path.basename(n).lower()
+                                  if (bn.startswith("reader_preview") or bn.startswith("preview")) and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                      reader_prev = n
+                                      break
+
+                          is_reader_only = "reader" in zip_path.lower() and not app_prev
+                          out_path = os.path.join(PREVIEW_ROOT, rel_no_ext + ".jpg")
+                          os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+                          if app_prev and reader_prev and not is_reader_only:
+                              img = composite_store_card(zf.read(app_prev), zf.read(reader_prev))
+                              img.save(out_path, "JPEG", quality=90, optimize=True)
+                              return out_path
+                          elif reader_prev:
+                              img = Image.open(io.BytesIO(zf.read(reader_prev))).convert("RGB")
+                              img.save(out_path, "JPEG", quality=90, optimize=True)
+                              return out_path
+                          elif app_prev:
+                              img = Image.open(io.BytesIO(zf.read(app_prev))).convert("RGB")
+                              img.save(out_path, "JPEG", quality=90, optimize=True)
+                              return out_path
+                          return None
+
+                      # Plugin zip: extract icon.png / icon.*
+                      icon_name = find_member(zf, "icon.png") or find_member(zf, "icon.jpg") or find_member(zf, "icon.webp")
+                      if icon_name:
+                          out_path = os.path.join(PREVIEW_ROOT, rel_no_ext + ".png")
+                          os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                          img = Image.open(io.BytesIO(zf.read(icon_name))).convert("RGBA")
+                          img.save(out_path, "PNG", optimize=True)
+                          return out_path
+              except Exception as e:
+                  print(f"Skipped {zip_path}: {e}")
+              return None
+
+          generated = set()
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".github", PREVIEW_ROOT)]
+              for f in files:
+                  if not f.lower().endswith(".zip"):
+                      continue
+                  rel = os.path.relpath(os.path.join(root, f), ".")
+                  if rel.lower() == "plugin.zip":
+                      continue
+                  out = process_zip(rel)
+                  if out:
+                      generated.add(os.path.normpath(out))
+                      print(f"Generated: {out}")
+
+          # Remove stale previews for deleted zips
+          for root, _, files in os.walk(PREVIEW_ROOT):
+              for f in files:
+                  p = os.path.normpath(os.path.join(root, f))
+                  if p not in generated:
+                      os.remove(p)
+                      print(f"Removed stale: {p}")
+          PYEOF
+
+      - name: Commit and push generated previews
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .previews
+          if git diff --cached --quiet; then
+            echo "No preview changes to commit."
+          else
+            git commit -m "Auto-extract skin & plugin previews [skip ci]"
+            git push
+          fi
