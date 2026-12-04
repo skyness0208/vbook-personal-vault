@@ -22,17 +22,68 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Pillow
-        run: pip install --quiet pillow
+      - name: Install Pillow & Vietnamese fonts
+        run: |
+          pip install --quiet pillow
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-core > /dev/null
 
-      - name: Extract and composite previews from ZIP packages
+      - name: Extract, composite, and render titled cards
         run: |
           python3 - << 'PYEOF'
-          import io, json, os, zipfile
-          from PIL import Image, ImageDraw, ImageFilter
+          import io, json, os, re, zipfile
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
           PREVIEW_ROOT = ".previews"
           os.makedirs(PREVIEW_ROOT, exist_ok=True)
+
+          IGNORED_ROOT = {"plugin.json", "plugin.zip", "icon.png", "readme.md", "build.py", ".gitkeep", ".gitignore"}
+          IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+          def load_font(size):
+              candidates = [
+                  "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
+                  "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              ]
+              for c in candidates:
+                  if os.path.isfile(c):
+                      return ImageFont.truetype(c, size)
+              return ImageFont.load_default()
+
+          FONT_TITLE = load_font(34)
+
+          def clean_tag_words(s):
+              if not s:
+                  return ""
+              s = re.sub(r'(^|[\s\-_]+)(skin[\s\-_]*reader|skin[\s\-_]*app|reader|plugin|ext|tts|tl)(?=$|[\s\-_]+)', r'\1', s, flags=re.IGNORECASE)
+              s = re.sub(r'[\s\-_]{2,}', '-', s)
+              return re.sub(r'^[\s\-_]+|[\s\-_]+$', '', s)
+
+          def parse_names(rel_path):
+              parts = rel_path.replace("\\", "/").split("/")
+              filename = parts[-1]
+              base_no_ext = os.path.splitext(filename)[0]
+              group_name = ""
+              item_name = base_no_ext
+              for p in parts[:-1]:
+                  if p.startswith("#") and len(p) > 1:
+                      group_name = p[1:].strip()
+                      break
+              if not group_name and filename.startswith("#"):
+                  rest = filename[1:]
+                  if "-" in rest:
+                      g, it = rest.split("-", 1)
+                      if g.strip() and it.strip():
+                          group_name = g.strip()
+                          item_name = os.path.splitext(it.strip())[0]
+                  if not group_name:
+                      group_name = os.path.splitext(rest)[0].strip()
+                      item_name = os.path.splitext(rest)[0].strip()
+              disp_item = clean_tag_words(item_name) or item_name
+              disp_group = (clean_tag_words(group_name) or group_name) if group_name else ""
+              return disp_item, disp_group
 
           def find_member(zf, rel_path):
               if not rel_path:
@@ -57,7 +108,6 @@ jobs:
                   app_img = app_img.resize((int(W * scale), int(H * scale)), Image.LANCZOS)
                   W, H = app_img.size
 
-              # Reader inset: ~44% width, rounded corners + subtle border + soft shadow at bottom-right
               inset_w = int(W * 0.44)
               inset_h = int(inset_w * reader_img.height / float(reader_img.width))
               max_h = int(H * 0.46)
@@ -68,19 +118,15 @@ jobs:
               inset = reader_img.resize((inset_w, inset_h), Image.LANCZOS)
               radius = max(12, int(inset_w * 0.06))
 
-              # Antialiased rounded corner mask (2x supersampled)
               mask = Image.new("L", (inset_w * 2, inset_h * 2), 0)
-              mdraw = ImageDraw.Draw(mask)
-              mdraw.rounded_rectangle([0, 0, inset_w * 2 - 1, inset_h * 2 - 1], radius=radius * 2, fill=255)
+              ImageDraw.Draw(mask).rounded_rectangle([0, 0, inset_w * 2 - 1, inset_h * 2 - 1], radius=radius * 2, fill=255)
               mask = mask.resize((inset_w, inset_h), Image.LANCZOS)
 
               rounded_inset = Image.new("RGBA", (inset_w, inset_h), (0, 0, 0, 0))
               rounded_inset.paste(inset, (0, 0), mask)
 
-              # Subtle border around inset
               border_layer = Image.new("RGBA", (inset_w, inset_h), (0, 0, 0, 0))
-              bdraw = ImageDraw.Draw(border_layer)
-              bdraw.rounded_rectangle([0, 0, inset_w - 1, inset_h - 1], radius=radius, outline=(255, 255, 255, 70), width=max(1, int(W * 0.0025)))
+              ImageDraw.Draw(border_layer).rounded_rectangle([0, 0, inset_w - 1, inset_h - 1], radius=radius, outline=(255, 255, 255, 70), width=max(1, int(W * 0.0025)))
               rounded_inset = Image.alpha_composite(rounded_inset, border_layer)
 
               margin_r = int(W * 0.03)
@@ -88,11 +134,9 @@ jobs:
               pos_x = W - inset_w - margin_r
               pos_y = H - inset_h - margin_b
 
-              # Soft drop shadow
               pad = max(16, int(W * 0.025))
               shadow_alpha = Image.new("L", (inset_w + pad * 2, inset_h + pad * 2), 0)
-              sdraw = ImageDraw.Draw(shadow_alpha)
-              sdraw.rounded_rectangle([pad, pad, pad + inset_w - 1, pad + inset_h - 1], radius=radius, fill=165)
+              ImageDraw.Draw(shadow_alpha).rounded_rectangle([pad, pad, pad + inset_w - 1, pad + inset_h - 1], radius=radius, fill=165)
               shadow_alpha = shadow_alpha.filter(ImageFilter.GaussianBlur(radius=pad // 2))
               shadow = Image.new("RGBA", shadow_alpha.size, (0, 0, 0, 0))
               shadow.putalpha(shadow_alpha)
@@ -102,7 +146,60 @@ jobs:
               canvas.alpha_composite(rounded_inset, (pos_x, pos_y))
               return canvas.convert("RGB")
 
-          def process_zip(zip_path):
+          def render_titled_card(img_rgb, title_text):
+              # 2:3 card (480x720): image pinned to TOP, dark bottom bar with crisp Vietnamese title (no top gap)
+              CW, CH = 480, 720
+              BAR_H = 84
+              IMG_AREA_H = CH - BAR_H
+
+              canvas = Image.new("RGB", (CW, CH), (16, 20, 15))
+              iw, ih = img_rgb.size
+              scale = min(CW / float(iw), IMG_AREA_H / float(ih))
+              nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
+              resized = img_rgb.resize((nw, nh), Image.LANCZOS)
+              # Pin flush to TOP (y=0), center horizontally
+              px = (CW - nw) // 2
+              py = 0
+              canvas.paste(resized, (px, py))
+
+              draw = ImageDraw.Draw(canvas)
+              bar_top = max(nh, IMG_AREA_H)
+              if bar_top > CH - 64:
+                  bar_top = IMG_AREA_H
+              draw.rectangle([0, bar_top, CW, CH], fill=(20, 25, 19))
+              draw.line([(16, bar_top), (CW - 16, bar_top)], fill=(72, 66, 44), width=2)
+
+              # Ellipsize title if wider than card padding
+              max_tw = CW - 36
+              text = (title_text or "").strip()
+              if text:
+                  bbox = draw.textbbox((0, 0), text, font=FONT_TITLE)
+                  while (bbox[2] - bbox[0]) > max_tw and len(text) > 2:
+                      text = text[:-1].rstrip()
+                      bbox = draw.textbbox((0, 0), text + "...", font=FONT_TITLE)
+                  if text != (title_text or "").strip():
+                      text = text + "..."
+                  bbox = draw.textbbox((0, 0), text, font=FONT_TITLE)
+                  tw = bbox[2] - bbox[0]
+                  th = bbox[3] - bbox[1]
+                  tx = (CW - tw) // 2 - bbox[0]
+                  ty = bar_top + ((CH - bar_top) - th) // 2 - bbox[1]
+                  draw.text((tx, ty), text, font=FONT_TITLE, fill=(240, 232, 208))
+              return canvas
+
+          def save_titled_variants(base_img_rgb, rel_no_ext, rel_path, generated):
+              disp_item, disp_group = parse_names(rel_path)
+              fc_path = os.path.join(PREVIEW_ROOT, rel_no_ext + "__filecard.jpg")
+              os.makedirs(os.path.dirname(fc_path), exist_ok=True)
+              render_titled_card(base_img_rgb, disp_item).save(fc_path, "JPEG", quality=90, optimize=True)
+              generated.add(os.path.normpath(fc_path))
+
+              if disp_group:
+                  gc_path = os.path.join(PREVIEW_ROOT, rel_no_ext + "__groupcard.jpg")
+                  render_titled_card(base_img_rgb, disp_group).save(gc_path, "JPEG", quality=90, optimize=True)
+                  generated.add(os.path.normpath(gc_path))
+
+          def process_zip(zip_path, generated):
               rel_no_ext = os.path.splitext(zip_path)[0]
               try:
                   with zipfile.ZipFile(zip_path, "r") as zf:
@@ -113,16 +210,15 @@ jobs:
                           app_prev = find_member(zf, skin_data.get("appPreview"))
                           reader_prev = find_member(zf, skin_data.get("preview"))
 
-                          # Fallback by common preview filenames if fields omitted
                           if not app_prev:
                               for n in names:
-                                  if os.path.basename(n).lower().startswith("app_preview") and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                  if os.path.basename(n).lower().startswith("app_preview") and n.lower().endswith(IMG_EXTS):
                                       app_prev = n
                                       break
                           if not reader_prev:
                               for n in names:
                                   bn = os.path.basename(n).lower()
-                                  if (bn.startswith("reader_preview") or bn.startswith("preview")) and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                  if (bn.startswith("reader_preview") or bn.startswith("preview")) and n.lower().endswith(IMG_EXTS):
                                       reader_prev = n
                                       break
 
@@ -130,47 +226,73 @@ jobs:
                           out_path = os.path.join(PREVIEW_ROOT, rel_no_ext + ".jpg")
                           os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-                          if app_prev and reader_prev and not is_reader_only:
-                              img = composite_store_card(zf.read(app_prev), zf.read(reader_prev))
-                              img.save(out_path, "JPEG", quality=90, optimize=True)
-                              return out_path
-                          elif reader_prev:
-                              img = Image.open(io.BytesIO(zf.read(reader_prev))).convert("RGB")
-                              img.save(out_path, "JPEG", quality=90, optimize=True)
-                              return out_path
-                          elif app_prev:
-                              img = Image.open(io.BytesIO(zf.read(app_prev))).convert("RGB")
-                              img.save(out_path, "JPEG", quality=90, optimize=True)
-                              return out_path
-                          return None
+                          # Save raw appPreview & preview for Skin app chapter display
+                          if app_prev and not is_reader_only:
+                              app_out = os.path.join(PREVIEW_ROOT, rel_no_ext + "__app.jpg")
+                              Image.open(io.BytesIO(zf.read(app_prev))).convert("RGB").save(app_out, "JPEG", quality=90, optimize=True)
+                              generated.add(os.path.normpath(app_out))
+                          if reader_prev and not is_reader_only:
+                              rdr_out = os.path.join(PREVIEW_ROOT, rel_no_ext + "__reader.jpg")
+                              Image.open(io.BytesIO(zf.read(reader_prev))).convert("RGB").save(rdr_out, "JPEG", quality=90, optimize=True)
+                              generated.add(os.path.normpath(rdr_out))
 
-                      # Plugin zip: extract icon.png / icon.*
+                          base_img = None
+                          if app_prev and reader_prev and not is_reader_only:
+                              base_img = composite_store_card(zf.read(app_prev), zf.read(reader_prev))
+                          elif reader_prev:
+                              base_img = Image.open(io.BytesIO(zf.read(reader_prev))).convert("RGB")
+                          elif app_prev:
+                              base_img = Image.open(io.BytesIO(zf.read(app_prev))).convert("RGB")
+
+                          if base_img is not None:
+                              base_img.save(out_path, "JPEG", quality=90, optimize=True)
+                              generated.add(os.path.normpath(out_path))
+                              save_titled_variants(base_img, rel_no_ext, zip_path, generated)
+                              print(f"Generated skin previews for: {zip_path}")
+                          return
+
                       icon_name = find_member(zf, "icon.png") or find_member(zf, "icon.jpg") or find_member(zf, "icon.webp")
                       if icon_name:
                           out_path = os.path.join(PREVIEW_ROOT, rel_no_ext + ".png")
                           os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                          img = Image.open(io.BytesIO(zf.read(icon_name))).convert("RGBA")
-                          img.save(out_path, "PNG", optimize=True)
-                          return out_path
+                          icon_rgba = Image.open(io.BytesIO(zf.read(icon_name))).convert("RGBA")
+                          icon_rgba.save(out_path, "PNG", optimize=True)
+                          generated.add(os.path.normpath(out_path))
+                          bg = Image.new("RGB", icon_rgba.size, (16, 20, 15))
+                          bg.paste(icon_rgba, (0, 0), icon_rgba)
+                          save_titled_variants(bg, rel_no_ext, zip_path, generated)
+                          print(f"Generated plugin previews for: {zip_path}")
               except Exception as e:
                   print(f"Skipped {zip_path}: {e}")
-              return None
 
           generated = set()
+          all_files = []
           for root, dirs, files in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", ".github", PREVIEW_ROOT)]
               for f in files:
-                  if not f.lower().endswith(".zip"):
-                      continue
                   rel = os.path.relpath(os.path.join(root, f), ".")
-                  if rel.lower() == "plugin.zip":
+                  if rel.lower() in IGNORED_ROOT:
                       continue
-                  out = process_zip(rel)
-                  if out:
-                      generated.add(os.path.normpath(out))
-                      print(f"Generated: {out}")
+                  all_files.append(rel)
 
-          # Remove stale previews for deleted zips
+          non_img_bases = {os.path.splitext(p)[0].lower() for p in all_files if not p.lower().endswith(IMG_EXTS)}
+
+          for rel in all_files:
+              low = rel.lower()
+              if low.endswith(".zip"):
+                  process_zip(rel, generated)
+              elif low.endswith(IMG_EXTS):
+                  # Also generate titled cards for standalone images (wallpapers) so Hiện hết hình works cleanly on them too
+                  stem = os.path.splitext(rel)[0]
+                  m = re.match(r'^(.*?)\s*\(\d+\)$', stem)
+                  base_key = (m.group(1).strip() if m else stem).lower()
+                  if base_key not in non_img_bases:
+                      try:
+                          img = Image.open(rel).convert("RGB")
+                          save_titled_variants(img, stem, rel, generated)
+                      except Exception as e:
+                          print(f"Skipped image {rel}: {e}")
+
           for root, _, files in os.walk(PREVIEW_ROOT):
               for f in files:
                   p = os.path.normpath(os.path.join(root, f))
